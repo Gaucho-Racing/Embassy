@@ -193,6 +193,10 @@ func requireBridgeableChannel(s *discordgo.Session, i *discordgo.InteractionCrea
 		respondEphemeral(s, i, "Something went wrong looking up this channel. Try again in a minute.")
 		return false
 	}
+	if channel.IsThread() {
+		respondEphemeral(s, i, "Threads can't be connected. Run this in the parent channel instead.")
+		return false
+	}
 	if channel.Type != discordgo.ChannelTypeGuildText && channel.Type != discordgo.ChannelTypeGuildNews {
 		respondEphemeral(s, i, "Only regular text and announcement channels can be connected.")
 		return false
