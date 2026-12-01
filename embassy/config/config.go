@@ -6,7 +6,7 @@ import (
 )
 
 const Name = "embassy"
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 var Env = os.Getenv("ENV")
 var Port = os.Getenv("PORT")
