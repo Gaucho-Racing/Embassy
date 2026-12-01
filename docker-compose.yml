@@ -1,0 +1,46 @@
+services:
+  embassy:
+    container_name: embassy-embassy
+    build:
+      context: ./embassy
+      dockerfile: Dockerfile.dev
+    restart: always
+    working_dir: /app
+    ports:
+      - "127.0.0.1:10410:9999"
+    volumes:
+      - ./embassy:/app
+      - embassy_gopath:/go
+    depends_on:
+      - db
+    environment:
+      ENV: DEV
+      PORT: 9999
+      DATABASE_HOST: db
+      DATABASE_PORT: 5432
+      DATABASE_USER: postgres
+      DATABASE_PASSWORD: password
+      DATABASE_NAME: embassy
+      DISCORD_TOKEN: ${DISCORD_TOKEN}
+      DISCORD_HOME_GUILD: ${DISCORD_HOME_GUILD}
+      HOME_LABEL: ${HOME_LABEL}
+      INVITE_TTL: ${INVITE_TTL:-24h}
+      MESSAGE_MAP_RETENTION: ${MESSAGE_MAP_RETENTION:-720h}
+      MAX_ATTACHMENT_BYTES: ${MAX_ATTACHMENT_BYTES:-20971520}
+
+  db:
+    container_name: embassy-db
+    image: postgres:18-alpine
+    restart: always
+    ports:
+      - "127.0.0.1:5434:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: embassy
+    volumes:
+      - pgdata:/var/lib/postgresql
+
+volumes:
+  embassy_gopath:
+  pgdata:
