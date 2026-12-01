@@ -38,7 +38,7 @@ func TestChunkContent(t *testing.T) {
 }
 
 func TestWebhookUsername(t *testing.T) {
-	if got := WebhookUsername("Bharat", "Mapache"); got != "Bharat · Mapache" {
+	if got := WebhookUsername("Bharat", "Mapache"); got != "Bharat (Mapache)" {
 		t.Fatalf("unexpected username %q", got)
 	}
 
@@ -48,7 +48,7 @@ func TestWebhookUsername(t *testing.T) {
 	}
 
 	long := WebhookUsername(strings.Repeat("x", 200), "Mapache")
-	if utf8.RuneCountInString(long) != maxUsernameRunes || !strings.HasSuffix(long, " · Mapache") {
+	if utf8.RuneCountInString(long) != maxUsernameRunes || !strings.HasSuffix(long, " (Mapache)") {
 		t.Fatalf("long names should be truncated while keeping the label, got %q", long)
 	}
 }

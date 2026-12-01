@@ -63,11 +63,11 @@ func shouldRelay(m *discordgo.Message) bool {
 }
 
 func RelayMessageCreate(m *discordgo.Message) {
-	links := LinksForChannel(m.ChannelID)
-	if len(links) == 0 || !shouldRelay(m) {
+	link, ok := LinkForChannel(m.ChannelID)
+	if !ok || !shouldRelay(m) {
 		return
 	}
-	enqueue(m.ChannelID, func() { relayCreate(m, links) })
+	enqueue(m.ChannelID, func() { relayCreate(m, link) })
 }
 
 func RelayMessageUpdate(m *discordgo.Message) {
@@ -93,53 +93,49 @@ type downloadedAttachment struct {
 	data        []byte
 }
 
-func relayCreate(m *discordgo.Message, links []model.Link) {
+func relayCreate(m *discordgo.Message, link model.Link) {
 	files, skippedNotes := downloadAttachments(m.Attachments)
-	username := AuthorDisplayName(m)
+	source, target := link.Sides(m.ChannelID)
+	body, pingUserIDs := RewriteMentions(m, target.GuildID)
+	chunks := ChunkContent(composeContent(m, link, target, body, skippedNotes))
+	if len(chunks) == 0 && len(files) == 0 {
+		return
+	}
+	if len(chunks) == 0 {
+		chunks = []string{""}
+	}
+
+	username := WebhookUsername(AuthorDisplayName(m), source.Label)
 	avatar := AuthorAvatarURL(m)
-	body := RewriteMentions(m)
-
-	for _, link := range links {
-		targetChannelID, targetGuildID, sourceLabel, _ := LinkCounterpart(link, m.ChannelID)
-		content := composeContent(m, link, targetGuildID, targetChannelID, body, skippedNotes)
-		chunks := ChunkContent(content)
-		if len(chunks) == 0 && len(files) == 0 {
-			continue
+	for part, chunk := range chunks {
+		params := &discordgo.WebhookParams{
+			Content:         chunk,
+			Username:        username,
+			AvatarURL:       avatar,
+			AllowedMentions: allowedUserMentions(pingUserIDs),
 		}
-		if len(chunks) == 0 {
-			chunks = []string{""}
+		if part == len(chunks)-1 {
+			params.Files = toDiscordFiles(files)
 		}
-
-		for part, chunk := range chunks {
-			params := &discordgo.WebhookParams{
-				Content:         chunk,
-				Username:        WebhookUsername(username, sourceLabel),
-				AvatarURL:       avatar,
-				AllowedMentions: noMentions(),
-			}
-			if part == len(chunks)-1 {
-				params.Files = toDiscordFiles(files)
-			}
-			var sent *discordgo.Message
-			err := withWebhook(targetChannelID, targetGuildID, func(hook model.ChannelWebhook) error {
-				var execErr error
-				sent, execErr = Discord.WebhookExecute(hook.WebhookID, hook.WebhookToken, true, params)
-				return execErr
-			})
-			if err != nil {
-				logger.SugarLogger.Errorf("link %s: failed to mirror message %s into %s: %v", link.ID, m.ID, targetChannelID, err)
-				break
-			}
-			if err := CreateMessageMap(model.MessageMap{
-				LinkID:          link.ID,
-				SourceChannelID: m.ChannelID,
-				SourceMessageID: m.ID,
-				TargetChannelID: targetChannelID,
-				TargetMessageID: sent.ID,
-				Part:            part,
-			}); err != nil {
-				logger.SugarLogger.Errorf("link %s: failed to record mapping for %s: %v", link.ID, m.ID, err)
-			}
+		var sent *discordgo.Message
+		err := withWebhook(target.ChannelID, target.GuildID, func(hook model.ChannelWebhook) error {
+			var execErr error
+			sent, execErr = Discord.WebhookExecute(hook.WebhookID, hook.WebhookToken, true, params)
+			return execErr
+		})
+		if err != nil {
+			logger.SugarLogger.Errorf("link %s: failed to mirror message %s into %s: %v", link.ID, m.ID, target.ChannelID, err)
+			return
+		}
+		if err := CreateMessageMap(model.MessageMap{
+			LinkID:          link.ID,
+			SourceChannelID: m.ChannelID,
+			SourceMessageID: m.ID,
+			TargetChannelID: target.ChannelID,
+			TargetMessageID: sent.ID,
+			Part:            part,
+		}); err != nil {
+			logger.SugarLogger.Errorf("link %s: failed to record mapping for %s: %v", link.ID, m.ID, err)
 		}
 	}
 }
@@ -153,52 +149,38 @@ func relayUpdate(m *discordgo.Message) {
 	if len(mappings) == 0 {
 		return
 	}
+	link, err := GetLinkByID(mappings[0].LinkID)
+	if err != nil {
+		return
+	}
 	if m.GuildID == "" {
 		if channel, err := GetChannel(m.ChannelID); err == nil {
 			m.GuildID = channel.GuildID
 		}
 	}
-	body := RewriteMentions(m)
-	skippedNotes := attachmentNotesOnly(m.Attachments)
+	_, target := link.Sides(m.ChannelID)
+	body, pingUserIDs := RewriteMentions(m, target.GuildID)
+	chunks := ChunkContent(composeContent(m, link, target, body, attachmentNotesOnly(m.Attachments)))
 
-	byLink := map[string][]model.MessageMap{}
-	order := []string{}
-	for _, mapping := range mappings {
-		if _, seen := byLink[mapping.LinkID]; !seen {
-			order = append(order, mapping.LinkID)
-		}
-		byLink[mapping.LinkID] = append(byLink[mapping.LinkID], mapping)
-	}
-
-	for _, linkID := range order {
-		link, err := GetLinkByID(linkID)
-		if err != nil {
+	for i, mapping := range mappings {
+		if i >= len(chunks) {
+			deleteMirror(target, mapping)
 			continue
 		}
-		targetChannelID, targetGuildID, _, _ := LinkCounterpart(link, m.ChannelID)
-		chunks := ChunkContent(composeContent(m, link, targetGuildID, targetChannelID, body, skippedNotes))
-		existing := byLink[linkID]
-
-		for i, mapping := range existing {
-			if i >= len(chunks) {
-				deleteMirror(targetChannelID, targetGuildID, mapping)
-				continue
-			}
-			content := chunks[i]
-			err := withWebhook(targetChannelID, targetGuildID, func(hook model.ChannelWebhook) error {
-				_, editErr := Discord.WebhookMessageEdit(hook.WebhookID, hook.WebhookToken, mapping.TargetMessageID, &discordgo.WebhookEdit{
-					Content:         &content,
-					AllowedMentions: noMentions(),
-				})
-				return editErr
+		content := chunks[i]
+		err := withWebhook(target.ChannelID, target.GuildID, func(hook model.ChannelWebhook) error {
+			_, editErr := Discord.WebhookMessageEdit(hook.WebhookID, hook.WebhookToken, mapping.TargetMessageID, &discordgo.WebhookEdit{
+				Content:         &content,
+				AllowedMentions: allowedUserMentions(pingUserIDs),
 			})
-			if err != nil {
-				logger.SugarLogger.Errorf("link %s: failed to edit mirror %s: %v", link.ID, mapping.TargetMessageID, err)
-			}
+			return editErr
+		})
+		if err != nil {
+			logger.SugarLogger.Errorf("link %s: failed to edit mirror %s: %v", link.ID, mapping.TargetMessageID, err)
 		}
-		if len(chunks) > len(existing) {
-			logger.SugarLogger.Warnf("link %s: edit of %s grew past %d chunks, extra content not mirrored", link.ID, m.ID, len(existing))
-		}
+	}
+	if len(chunks) > len(mappings) {
+		logger.SugarLogger.Warnf("link %s: edit of %s grew past %d chunks, extra content not mirrored", link.ID, m.ID, len(mappings))
 	}
 }
 
@@ -208,21 +190,21 @@ func relayDelete(messageID string) {
 		logger.SugarLogger.Errorf("failed to load mappings for deleted message %s: %v", messageID, err)
 		return
 	}
-	for _, mapping := range mappings {
-		link, err := GetLinkByID(mapping.LinkID)
-		if err != nil {
-			continue
+	if len(mappings) > 0 {
+		if link, err := GetLinkByID(mappings[0].LinkID); err == nil {
+			_, target := link.Sides(mappings[0].SourceChannelID)
+			for _, mapping := range mappings {
+				deleteMirror(target, mapping)
+			}
 		}
-		_, targetGuildID, _, _ := LinkCounterpart(link, mapping.SourceChannelID)
-		deleteMirror(mapping.TargetChannelID, targetGuildID, mapping)
 	}
 	if err := DeleteMessageMapsByTarget(messageID); err != nil {
 		logger.SugarLogger.Errorf("failed to clear mappings targeting %s: %v", messageID, err)
 	}
 }
 
-func deleteMirror(channelID, guildID string, mapping model.MessageMap) {
-	err := withWebhook(channelID, guildID, func(hook model.ChannelWebhook) error {
+func deleteMirror(target model.LinkSide, mapping model.MessageMap) {
+	err := withWebhook(target.ChannelID, target.GuildID, func(hook model.ChannelWebhook) error {
 		return Discord.WebhookMessageDelete(hook.WebhookID, hook.WebhookToken, mapping.TargetMessageID)
 	})
 	if err != nil && restErrorCode(err) != discordgo.ErrCodeUnknownMessage {
@@ -234,9 +216,9 @@ func deleteMirror(channelID, guildID string, mapping model.MessageMap) {
 	}
 }
 
-func composeContent(m *discordgo.Message, link model.Link, targetGuildID, targetChannelID, body string, notes []string) string {
+func composeContent(m *discordgo.Message, link model.Link, target model.LinkSide, body string, notes []string) string {
 	var sb strings.Builder
-	if prefix := replyPrefix(m, link, targetGuildID, targetChannelID); prefix != "" {
+	if prefix := replyPrefix(m, link, target); prefix != "" {
 		sb.WriteString(prefix)
 		sb.WriteString("\n")
 	}
@@ -254,7 +236,7 @@ func composeContent(m *discordgo.Message, link model.Link, targetGuildID, target
 
 // replyPrefix renders a reply as a subtext line linking to the mirrored
 // parent. Webhooks can't send real replies, so this is the closest analogue.
-func replyPrefix(m *discordgo.Message, link model.Link, targetGuildID, targetChannelID string) string {
+func replyPrefix(m *discordgo.Message, link model.Link, target model.LinkSide) string {
 	if m.MessageReference == nil || m.Type != discordgo.MessageTypeReply {
 		return ""
 	}
@@ -276,7 +258,7 @@ func replyPrefix(m *discordgo.Message, link model.Link, targetGuildID, targetCha
 	if !ok {
 		return fmt.Sprintf("-# ↪ replying to %s", name)
 	}
-	return fmt.Sprintf("-# ↪ replying to [%s](%s)", name, JumpURL(targetGuildID, targetChannelID, targetMessageID))
+	return fmt.Sprintf("-# ↪ replying to [%s](%s)", name, JumpURL(target.GuildID, target.ChannelID, targetMessageID))
 }
 
 func downloadAttachments(attachments []*discordgo.MessageAttachment) ([]downloadedAttachment, []string) {

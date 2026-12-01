@@ -13,9 +13,8 @@ import (
 
 const webhookName = "Embassy"
 
-// webhookMu serialises webhook creation. Several source channels can mirror
-// into the same home channel concurrently, and without this each would
-// create its own webhook on a cold cache.
+// webhookMu serialises webhook lookup and creation so concurrent callers on a
+// cold cache can't each create their own webhook for the same channel.
 var webhookMu sync.Mutex
 
 func GetOrCreateWebhook(channelID, guildID string) (model.ChannelWebhook, error) {

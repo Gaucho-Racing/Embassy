@@ -7,7 +7,6 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/gaucho-racing/embassy/embassy/config"
-	"github.com/gaucho-racing/embassy/embassy/model"
 	"github.com/gaucho-racing/embassy/embassy/pkg/logger"
 	"github.com/gaucho-racing/embassy/embassy/service"
 )
@@ -17,6 +16,16 @@ const embassyCommandName = "embassy"
 const maxLabelRunes = 40
 
 var manageChannels int64 = discordgo.PermissionManageChannels
+
+func labelOption(description string, required bool) *discordgo.ApplicationCommandOption {
+	return &discordgo.ApplicationCommandOption{
+		Type:        discordgo.ApplicationCommandOptionString,
+		Name:        "label",
+		Description: description,
+		Required:    required,
+		MaxLength:   maxLabelRunes,
+	}
+}
 
 var applicationCommands = []*discordgo.ApplicationCommand{
 	{
@@ -30,12 +39,7 @@ var applicationCommands = []*discordgo.ApplicationCommand{
 				Name:        "invite",
 				Description: "Create a one-time code another server can use to connect to this channel",
 				Options: []*discordgo.ApplicationCommandOption{
-					{
-						Type:        discordgo.ApplicationCommandOptionString,
-						Name:        "label",
-						Description: "Name shown next to our messages on their side",
-						MaxLength:   maxLabelRunes,
-					},
+					labelOption("Name shown next to this server's messages on their side (defaults to this server's name)", false),
 				},
 			},
 			{
@@ -49,30 +53,26 @@ var applicationCommands = []*discordgo.ApplicationCommand{
 						Description: "The invite code you were given",
 						Required:    true,
 					},
-					{
-						Type:        discordgo.ApplicationCommandOptionString,
-						Name:        "label",
-						Description: "Name shown next to your messages on their side (defaults to this server's name)",
-						MaxLength:   maxLabelRunes,
-					},
+					labelOption("Name shown next to this server's messages on their side (defaults to this server's name)", false),
+				},
+			},
+			{
+				Type:        discordgo.ApplicationCommandOptionSubCommand,
+				Name:        "label",
+				Description: "Change the name shown next to this server's messages on the other side",
+				Options: []*discordgo.ApplicationCommandOption{
+					labelOption("New label, e.g. your company or team name", true),
 				},
 			},
 			{
 				Type:        discordgo.ApplicationCommandOptionSubCommand,
 				Name:        "status",
-				Description: "Show which servers this channel is connected to",
+				Description: "Show which server this channel is connected to",
 			},
 			{
 				Type:        discordgo.ApplicationCommandOptionSubCommand,
 				Name:        "unlink",
-				Description: "Disconnect this channel from another server",
-				Options: []*discordgo.ApplicationCommandOption{
-					{
-						Type:        discordgo.ApplicationCommandOptionString,
-						Name:        "link",
-						Description: "Link ID from /embassy status (only needed when several servers are connected)",
-					},
-				},
+				Description: "Disconnect this channel from the other server",
 			},
 			{
 				Type:        discordgo.ApplicationCommandOptionSubCommand,
@@ -84,47 +84,39 @@ var applicationCommands = []*discordgo.ApplicationCommand{
 }
 
 func Invite(s *discordgo.Session, i *discordgo.InteractionCreate, sub *discordgo.ApplicationCommandInteractionDataOption) {
-	if i.GuildID != config.DiscordHomeGuild {
-		respondEphemeral(s, i, "Invites can only be created from the home server. To connect to it, use `/embassy accept` with a code you were given.")
-		return
-	}
 	if !requireBridgeableChannel(s, i) {
 		return
 	}
-	label := config.HomeLabel
-	if opt := sub.GetOption("label"); opt != nil {
-		label = sanitizeLabel(opt.StringValue(), label)
-	}
+	label := labelFromOption(sub, service.GetGuildName(i.GuildID))
 	invite, err := service.CreateInvite(i.GuildID, i.ChannelID, label, interactionUserID(i))
+	if errors.Is(err, service.ErrChannelAlreadyLinked) {
+		respondEphemeral(s, i, "This channel is already connected to another server. Run `/embassy unlink` first.")
+		return
+	}
 	if err != nil {
 		logger.SugarLogger.Errorf("failed to create invite: %v", err)
 		respondEphemeral(s, i, "Something went wrong creating the invite. Try again in a minute.")
 		return
 	}
 	respondEphemeral(s, i, fmt.Sprintf(
-		"Invite code: `%s` (single use, expires <t:%d:R>)\n\nSend it to an admin in the other server. Once Embassy is added there, they run `/embassy accept code:%s` in the channel they want to connect. Messages from this channel will be labeled **%s** on their side.",
+		"Invite code: `%s` (single use, expires <t:%d:R>)\n\nSend it to an admin in the other server. Once Embassy is added there, they run `/embassy accept code:%s` in the channel they want to connect. Messages from this channel will show as **Name (%s)** on their side.",
 		invite.Code, invite.ExpiresAt.Unix(), invite.Code, label,
 	))
 }
 
 func Accept(s *discordgo.Session, i *discordgo.InteractionCreate, sub *discordgo.ApplicationCommandInteractionDataOption) {
-	if i.GuildID == config.DiscordHomeGuild {
-		respondEphemeral(s, i, "Invites are accepted from the other server, not the home server.")
-		return
-	}
 	if !requireBridgeableChannel(s, i) {
 		return
 	}
 	code := sub.GetOption("code").StringValue()
-	label := service.GetGuildName(i.GuildID)
-	if opt := sub.GetOption("label"); opt != nil {
-		label = sanitizeLabel(opt.StringValue(), label)
-	}
-	label = sanitizeLabel(label, "External")
+	label := labelFromOption(sub, service.GetGuildName(i.GuildID))
 
 	link, err := service.RedeemInvite(code, i.GuildID, i.ChannelID, label, interactionUserID(i))
 	switch {
-	case errors.Is(err, service.ErrInviteInvalid), errors.Is(err, service.ErrChannelAlreadyLinked), errors.Is(err, service.ErrSameGuild):
+	case errors.Is(err, service.ErrInviteInvalid),
+		errors.Is(err, service.ErrChannelAlreadyLinked),
+		errors.Is(err, service.ErrInviterAlreadyLinked),
+		errors.Is(err, service.ErrSameGuild):
 		respondEphemeral(s, i, capitalize(err.Error())+".")
 		return
 	case err != nil:
@@ -132,57 +124,59 @@ func Accept(s *discordgo.Session, i *discordgo.InteractionCreate, sub *discordgo
 		respondEphemeral(s, i, "Something went wrong accepting the invite. Try again in a minute.")
 		return
 	}
-	respondEphemeral(s, i, fmt.Sprintf("Connected to **%s**.", link.HomeLabel))
+	respondEphemeral(s, i, fmt.Sprintf("Connected to **%s**. Messages from this channel will show as **Name (%s)** on their side.", link.LabelA, link.LabelB))
 	service.AnnounceLink(link)
 }
 
-func Status(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	links := service.LinksForChannel(i.ChannelID)
-	if len(links) == 0 {
-		respondEphemeral(s, i, "This channel isn't connected to any other server.")
+func Label(s *discordgo.Session, i *discordgo.InteractionCreate, sub *discordgo.ApplicationCommandInteractionDataOption) {
+	link, ok := service.LinkForChannel(i.ChannelID)
+	if !ok {
+		respondEphemeral(s, i, "This channel isn't connected to another server.")
 		return
 	}
-	var sb strings.Builder
-	sb.WriteString("This channel is connected to:\n")
-	for _, link := range links {
-		_, _, _, targetLabel := service.LinkCounterpart(link, i.ChannelID)
-		sb.WriteString(fmt.Sprintf("- **%s** since <t:%d:D> (`%s`)\n", targetLabel, link.CreatedAt.Unix(), link.ID))
+	self, _ := link.Sides(i.ChannelID)
+	label := labelFromOption(sub, self.Label)
+	if label == self.Label {
+		respondEphemeral(s, i, fmt.Sprintf("The label is already **%s**.", label))
+		return
 	}
-	respondEphemeral(s, i, sb.String())
+	updated, err := service.SetLinkLabel(link, i.ChannelID, label)
+	if err != nil {
+		logger.SugarLogger.Errorf("failed to update label on %s: %v", link.ID, err)
+		respondEphemeral(s, i, "Something went wrong updating the label. Try again in a minute.")
+		return
+	}
+	_, other := updated.Sides(i.ChannelID)
+	respondEphemeral(s, i, fmt.Sprintf("Messages from this channel will now show as **Name (%s)**.", label))
+	service.SendNotice(other.ChannelID, fmt.Sprintf("🏷️ **%s** is now **%s**.", self.Label, label))
 }
 
-func Unlink(s *discordgo.Session, i *discordgo.InteractionCreate, sub *discordgo.ApplicationCommandInteractionDataOption) {
-	links := service.LinksForChannel(i.ChannelID)
-	if len(links) == 0 {
-		respondEphemeral(s, i, "This channel isn't connected to any other server.")
+func Status(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	link, ok := service.LinkForChannel(i.ChannelID)
+	if !ok {
+		respondEphemeral(s, i, "This channel isn't connected to another server.")
 		return
 	}
-	var target *model.Link
-	if opt := sub.GetOption("link"); opt != nil {
-		id := strings.TrimSpace(opt.StringValue())
-		for idx := range links {
-			if links[idx].ID == id {
-				target = &links[idx]
-			}
-		}
-		if target == nil {
-			respondEphemeral(s, i, "That link isn't connected to this channel. Run `/embassy status` to see link IDs.")
-			return
-		}
-	} else if len(links) == 1 {
-		target = &links[0]
-	} else {
-		respondEphemeral(s, i, "This channel is connected to several servers. Run `/embassy status` and pass the `link` you want to remove.")
-		return
-	}
+	self, other := link.Sides(i.ChannelID)
+	respondEphemeral(s, i, fmt.Sprintf(
+		"Connected to **%s** since <t:%d:D>.\nMessages from here show as **Name (%s)**; theirs show as **Name (%s)**.\n-# Link `%s`",
+		other.Label, link.CreatedAt.Unix(), self.Label, other.Label, link.ID,
+	))
+}
 
-	if err := service.Unlink(*target, "disconnected by an admin"); err != nil {
-		logger.SugarLogger.Errorf("failed to unlink %s: %v", target.ID, err)
+func Unlink(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	link, ok := service.LinkForChannel(i.ChannelID)
+	if !ok {
+		respondEphemeral(s, i, "This channel isn't connected to another server.")
+		return
+	}
+	if err := service.Unlink(link, "disconnected by an admin"); err != nil {
+		logger.SugarLogger.Errorf("failed to unlink %s: %v", link.ID, err)
 		respondEphemeral(s, i, "Something went wrong disconnecting. Try again in a minute.")
 		return
 	}
-	_, _, _, targetLabel := service.LinkCounterpart(*target, i.ChannelID)
-	respondEphemeral(s, i, fmt.Sprintf("Disconnected from **%s**.", targetLabel))
+	_, other := link.Sides(i.ChannelID)
+	respondEphemeral(s, i, fmt.Sprintf("Disconnected from **%s**.", other.Label))
 }
 
 func Ping(s *discordgo.Session, i *discordgo.InteractionCreate) {
@@ -210,8 +204,16 @@ func requireBridgeableChannel(s *discordgo.Session, i *discordgo.InteractionCrea
 	return true
 }
 
+func labelFromOption(sub *discordgo.ApplicationCommandInteractionDataOption, fallback string) string {
+	fallback = sanitizeLabel(fallback, "External")
+	if opt := sub.GetOption("label"); opt != nil {
+		return sanitizeLabel(opt.StringValue(), fallback)
+	}
+	return fallback
+}
+
 func sanitizeLabel(label, fallback string) string {
-	label = strings.Join(strings.Fields(strings.NewReplacer("*", "", "_", "", "`", "", "~", "", "|", "").Replace(label)), " ")
+	label = strings.Join(strings.Fields(strings.NewReplacer("*", "", "_", "", "`", "", "~", "", "|", "", "(", "", ")", "").Replace(label)), " ")
 	if label == "" {
 		return fallback
 	}

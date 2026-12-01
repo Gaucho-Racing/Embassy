@@ -5,9 +5,9 @@ import "time"
 type LinkInvite struct {
 	ID               string     `json:"id" gorm:"primaryKey"`
 	Code             string     `json:"code" gorm:"uniqueIndex"`
-	HomeGuildID      string     `json:"home_guild_id" gorm:"index"`
-	HomeChannelID    string     `json:"home_channel_id" gorm:"index"`
-	HomeLabel        string     `json:"home_label"`
+	GuildID          string     `json:"guild_id" gorm:"index"`
+	ChannelID        string     `json:"channel_id" gorm:"index"`
+	Label            string     `json:"label"`
 	CreatedByUserID  string     `json:"created_by_user_id"`
 	ExpiresAt        time.Time  `json:"expires_at" gorm:"index"`
 	RedeemedAt       *time.Time `json:"redeemed_at"`

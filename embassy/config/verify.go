@@ -39,13 +39,6 @@ func Verify() {
 	if DiscordToken == "" {
 		logger.SugarLogger.Fatal("DISCORD_TOKEN is required")
 	}
-	if DiscordHomeGuild == "" {
-		logger.SugarLogger.Fatal("DISCORD_HOME_GUILD is required")
-	}
-	if HomeLabel == "" {
-		HomeLabel = "Gaucho Racing"
-		logger.SugarLogger.Infof("HOME_LABEL is not set, defaulting to %s", HomeLabel)
-	}
 	InviteTTLDuration = parseDurationOrFatal("INVITE_TTL", &InviteTTL, "24h")
 	MessageMapRetentionDuration = parseDurationOrFatal("MESSAGE_MAP_RETENTION", &MessageMapRetention, "720h")
 	if MaxAttachmentBytes == "" {

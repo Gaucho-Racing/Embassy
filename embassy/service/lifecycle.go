@@ -9,8 +9,8 @@ import (
 )
 
 func AnnounceLink(link model.Link) {
-	SendNotice(link.HomeChannelID, fmt.Sprintf("🔗 This channel is now connected to **%s**. Messages here are shared with them.", link.RemoteLabel))
-	SendNotice(link.RemoteChannelID, fmt.Sprintf("🔗 This channel is now connected to **%s**. Messages here are shared with them.", link.HomeLabel))
+	SendNotice(link.ChannelAID, fmt.Sprintf("🔗 This channel is now connected to **%s**. Messages here are shared with them.", link.LabelB))
+	SendNotice(link.ChannelBID, fmt.Sprintf("🔗 This channel is now connected to **%s**. Messages here are shared with them.", link.LabelA))
 }
 
 // Unlink removes a link and tells both sides why. Channels named in
@@ -23,18 +23,18 @@ func Unlink(link model.Link, reason string, unreachable ...string) error {
 	for _, channelID := range unreachable {
 		skip[channelID] = true
 	}
-	if !skip[link.HomeChannelID] {
-		SendNotice(link.HomeChannelID, fmt.Sprintf("🔌 This channel is no longer connected to **%s** (%s).", link.RemoteLabel, reason))
+	if !skip[link.ChannelAID] {
+		SendNotice(link.ChannelAID, fmt.Sprintf("🔌 This channel is no longer connected to **%s** (%s).", link.LabelB, reason))
 	}
-	if !skip[link.RemoteChannelID] {
-		SendNotice(link.RemoteChannelID, fmt.Sprintf("🔌 This channel is no longer connected to **%s** (%s).", link.HomeLabel, reason))
+	if !skip[link.ChannelBID] {
+		SendNotice(link.ChannelBID, fmt.Sprintf("🔌 This channel is no longer connected to **%s** (%s).", link.LabelA, reason))
 	}
-	logger.SugarLogger.Infof("unlinked %s (%s <-> %s): %s", link.ID, link.HomeChannelID, link.RemoteChannelID, reason)
+	logger.SugarLogger.Infof("unlinked %s (%s <-> %s): %s", link.ID, link.ChannelAID, link.ChannelBID, reason)
 	return nil
 }
 
 func HandleChannelDeleted(channelID string) {
-	for _, link := range LinksForChannel(channelID) {
+	if link, ok := LinkForChannel(channelID); ok {
 		if err := Unlink(link, "the connected channel was deleted", channelID); err != nil {
 			logger.SugarLogger.Errorf("failed to unlink %s after channel delete: %v", link.ID, err)
 		}
@@ -49,9 +49,9 @@ func HandleGuildRemoved(guildID string) {
 		return
 	}
 	for _, link := range links {
-		unreachable := link.RemoteChannelID
-		if link.HomeGuildID == guildID {
-			unreachable = link.HomeChannelID
+		unreachable := link.ChannelAID
+		if link.GuildBID == guildID {
+			unreachable = link.ChannelBID
 		}
 		if err := Unlink(link, "Embassy was removed from their server", unreachable); err != nil {
 			logger.SugarLogger.Errorf("failed to unlink %s after guild removal: %v", link.ID, err)

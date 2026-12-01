@@ -12,17 +12,23 @@ import (
 	"github.com/gaucho-racing/embassy/embassy/model"
 	ulid "github.com/gaucho-racing/ulid-go"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 var (
 	ErrInviteInvalid        = errors.New("that invite code is invalid, expired, or has already been used")
 	ErrChannelAlreadyLinked = errors.New("this channel is already connected to another server")
+	ErrInviterAlreadyLinked = errors.New("the channel that created this invite has since been connected elsewhere")
 	ErrSameGuild            = errors.New("an invite can't be accepted in the server that created it")
 )
 
 // Crockford base32 without I, L, O, U so codes survive being read aloud or retyped.
 const inviteAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+// redeemLockKey is a fixed Postgres advisory lock key. Holding it serialises
+// every redemption, which is what makes "a channel is in at most one link"
+// hold across both link columns; per-column unique indexes alone can't stop
+// a channel appearing as side A in one link and side B in another.
+const redeemLockKey = 0x656d6261737379
 
 func generateInviteCode() (string, error) {
 	raw := make([]byte, 8)
@@ -40,7 +46,10 @@ func NormalizeInviteCode(code string) string {
 	return strings.ToUpper(strings.TrimSpace(code))
 }
 
-func CreateInvite(homeGuildID, homeChannelID, homeLabel, createdByUserID string) (model.LinkInvite, error) {
+func CreateInvite(guildID, channelID, label, createdByUserID string) (model.LinkInvite, error) {
+	if IsChannelLinked(channelID) {
+		return model.LinkInvite{}, ErrChannelAlreadyLinked
+	}
 	code, err := generateInviteCode()
 	if err != nil {
 		return model.LinkInvite{}, err
@@ -48,9 +57,9 @@ func CreateInvite(homeGuildID, homeChannelID, homeLabel, createdByUserID string)
 	invite := model.LinkInvite{
 		ID:              ulid.Make().Prefixed("inv"),
 		Code:            code,
-		HomeGuildID:     homeGuildID,
-		HomeChannelID:   homeChannelID,
-		HomeLabel:       homeLabel,
+		GuildID:         guildID,
+		ChannelID:       channelID,
+		Label:           label,
 		CreatedByUserID: createdByUserID,
 		ExpiresAt:       time.Now().Add(config.InviteTTLDuration),
 	}
@@ -60,15 +69,17 @@ func CreateInvite(homeGuildID, homeChannelID, homeLabel, createdByUserID string)
 	return invite, nil
 }
 
-// RedeemInvite atomically consumes the invite and creates the link. The row
-// lock on the invite stops two concurrent accepts from both succeeding, and
-// the unique index on remote_channel_id backs up the already-linked check.
-func RedeemInvite(code, remoteGuildID, remoteChannelID, remoteLabel, acceptedByUserID string) (model.Link, error) {
+// RedeemInvite atomically consumes the invite and creates the link, with the
+// inviting channel as side A and the accepting channel as side B.
+func RedeemInvite(code, guildID, channelID, label, acceptedByUserID string) (model.Link, error) {
 	var link model.Link
 	err := database.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", redeemLockKey).Error; err != nil {
+			return err
+		}
+
 		var invite model.LinkInvite
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("code = ? AND redeemed_at IS NULL AND expires_at > ?", NormalizeInviteCode(code), time.Now()).
+		err := tx.Where("code = ? AND redeemed_at IS NULL AND expires_at > ?", NormalizeInviteCode(code), time.Now()).
 			First(&invite).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrInviteInvalid
@@ -76,35 +87,32 @@ func RedeemInvite(code, remoteGuildID, remoteChannelID, remoteLabel, acceptedByU
 		if err != nil {
 			return err
 		}
-		if invite.HomeGuildID == remoteGuildID {
+		if invite.GuildID == guildID {
 			return ErrSameGuild
 		}
-
-		var existing int64
-		if err := tx.Model(&model.Link{}).
-			Where("remote_channel_id = ? OR home_channel_id = ?", remoteChannelID, remoteChannelID).
-			Count(&existing).Error; err != nil {
+		if linked, err := channelLinked(tx, channelID); err != nil {
 			return err
-		}
-		if existing > 0 {
+		} else if linked {
 			return ErrChannelAlreadyLinked
+		}
+		if linked, err := channelLinked(tx, invite.ChannelID); err != nil {
+			return err
+		} else if linked {
+			return ErrInviterAlreadyLinked
 		}
 
 		link = model.Link{
 			ID:               ulid.Make().Prefixed("lnk"),
-			HomeGuildID:      invite.HomeGuildID,
-			HomeChannelID:    invite.HomeChannelID,
-			HomeLabel:        invite.HomeLabel,
-			RemoteGuildID:    remoteGuildID,
-			RemoteChannelID:  remoteChannelID,
-			RemoteLabel:      remoteLabel,
+			GuildAID:         invite.GuildID,
+			ChannelAID:       invite.ChannelID,
+			LabelA:           invite.Label,
+			GuildBID:         guildID,
+			ChannelBID:       channelID,
+			LabelB:           label,
 			CreatedByUserID:  invite.CreatedByUserID,
 			AcceptedByUserID: acceptedByUserID,
 		}
 		if err := tx.Create(&link).Error; err != nil {
-			if errors.Is(err, gorm.ErrDuplicatedKey) {
-				return ErrChannelAlreadyLinked
-			}
 			return err
 		}
 

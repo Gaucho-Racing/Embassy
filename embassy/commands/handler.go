@@ -81,10 +81,12 @@ func OnInteractionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		Invite(s, i, sub)
 	case "accept":
 		Accept(s, i, sub)
+	case "label":
+		Label(s, i, sub)
 	case "status":
 		Status(s, i)
 	case "unlink":
-		Unlink(s, i, sub)
+		Unlink(s, i)
 	case "ping":
 		Ping(s, i)
 	}

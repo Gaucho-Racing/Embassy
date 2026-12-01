@@ -11,6 +11,8 @@ import (
 const (
 	maxContentRunes  = 2000
 	maxUsernameRunes = 80
+
+	maxAllowedMentionUsers = 100
 )
 
 var (
@@ -36,10 +38,10 @@ func AuthorAvatarURL(m *discordgo.Message) string {
 	return m.Author.AvatarURL("256")
 }
 
-// WebhookUsername builds "Name · Label" within Discord's webhook username
+// WebhookUsername builds "Name (Label)" within Discord's webhook username
 // rules: at most 80 characters and no "discord" or "clyde" substrings.
 func WebhookUsername(name, label string) string {
-	suffix := " · " + label
+	suffix := " (" + label + ")"
 	name = forbiddenNamePattern.ReplaceAllStringFunc(name, defang)
 	suffix = forbiddenNamePattern.ReplaceAllStringFunc(suffix, defang)
 	room := maxUsernameRunes - utf8.RuneCountInString(suffix)
@@ -64,15 +66,27 @@ func defang(word string) string {
 	return string(runes)
 }
 
-// RewriteMentions turns user, role, and channel mentions into plain text,
-// because their IDs only resolve in the server they came from.
-func RewriteMentions(m *discordgo.Message) string {
+// RewriteMentions prepares content for the target guild. User IDs are
+// global, so a mentioned user who is also a member of the target guild keeps
+// a real mention and is returned in pingUserIDs for the allowed-mentions
+// list. Every other user, role, and channel mention becomes plain text,
+// because those IDs don't resolve outside the source guild. Only users in
+// m.Mentions are eligible, so mention syntax inside code blocks never pings.
+func RewriteMentions(m *discordgo.Message, targetGuildID string) (content string, pingUserIDs []string) {
 	mentioned := make(map[string]*discordgo.User, len(m.Mentions))
 	for _, u := range m.Mentions {
 		mentioned[u.ID] = u
 	}
-	content := userMentionPattern.ReplaceAllStringFunc(m.Content, func(match string) string {
+	pinged := map[string]bool{}
+	content = userMentionPattern.ReplaceAllStringFunc(m.Content, func(match string) string {
 		id := userMentionPattern.FindStringSubmatch(match)[1]
+		if _, ok := mentioned[id]; ok && IsGuildMember(targetGuildID, id) {
+			if !pinged[id] && len(pingUserIDs) < maxAllowedMentionUsers {
+				pinged[id] = true
+				pingUserIDs = append(pingUserIDs, id)
+			}
+			return "<@" + id + ">"
+		}
 		if member, err := Discord.State.Member(m.GuildID, id); err == nil && member.Nick != "" {
 			return "@" + member.Nick
 		}
@@ -95,7 +109,7 @@ func RewriteMentions(m *discordgo.Message) string {
 		}
 		return "#unknown-channel"
 	})
-	return content
+	return content, pingUserIDs
 }
 
 // ChunkContent splits content into pieces Discord will accept, preferring to
@@ -135,6 +149,8 @@ func truncateRunes(s string, max int) string {
 	return string(runes[:max])
 }
 
-func noMentions() *discordgo.MessageAllowedMentions {
-	return &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}
+// allowedUserMentions permits pings only for the listed users; @everyone,
+// @here, and roles are always suppressed.
+func allowedUserMentions(userIDs []string) *discordgo.MessageAllowedMentions {
+	return &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}, Users: userIDs}
 }
