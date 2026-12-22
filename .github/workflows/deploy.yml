@@ -87,7 +87,7 @@ jobs:
             done
           }
           {
-            echo "Bumps the Embassy service images to **${NEW_TAG#v}**:"
+            echo "Bumps the embassy service images to **${NEW_TAG#v}**:"
             echo
             for service in $SERVICES; do echo "- \`embassy-$service\` → \`${NEW_TAG#v}\`"; done
             echo
@@ -102,9 +102,10 @@ jobs:
               emit_commits -20 "$NEW_TAG"
             fi
             echo
-            echo "**[View all changes](https://github.com/${EMBASSY_REPO}/compare/${OLD_TAG}...${NEW_TAG})**"
+            echo "**[Click here to view all changes →](https://github.com/${EMBASSY_REPO}/compare/${OLD_TAG}...${NEW_TAG})**"
             echo
-            echo "_Opened automatically by the deploy workflow on release ${NEW_TAG}._"
+            echo "---"
+            echo "_Opened automatically by the \`deploy\` workflow on release ${NEW_TAG}._"
           } > "$RUNNER_TEMP/pr-body.md"
           cat "$RUNNER_TEMP/pr-body.md"
 
